@@ -12,10 +12,14 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 public class STLReader {
+    private static final int BINARY_HEADER_SIZE = 80;
+    private static final int BINARY_COUNT_SIZE = Integer.BYTES;
+    private static final int BINARY_FACET_SIZE = 50;
 
     /**
      * Reads an STL file (detects whether it is ASCII or Binary).
@@ -25,41 +29,79 @@ public class STLReader {
      * @throws IOException if an I/O error occurs
      */
     public static List<Facet> read(File file) throws IOException {
-        try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file))) {
-            if (isAscii(file)) {
-                return readAscii(new FileInputStream(file));
-            } else {
-                return readBinary(bis);
+        if (isBinary(file)) {
+            try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file))) {
+                return readBinary(bis, file.length());
             }
         }
+
+        return readAscii(new FileInputStream(file));
     }
 
-    private static boolean isAscii(File file) throws IOException {
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file)))) {
-            String firstLine = reader.readLine();
-            return firstLine != null && firstLine.trim().startsWith("solid");
+    private static boolean isBinary(File file) throws IOException {
+        if (file.length() < BINARY_HEADER_SIZE + BINARY_COUNT_SIZE) {
+            return false;
         }
+
+        byte[] headerAndCount = new byte[BINARY_HEADER_SIZE + BINARY_COUNT_SIZE];
+        try (InputStream input = new FileInputStream(file)) {
+            readFully(input, headerAndCount, "header and facet count");
+        }
+
+        long facetCount = Integer.toUnsignedLong(ByteBuffer.wrap(headerAndCount, BINARY_HEADER_SIZE,
+                BINARY_COUNT_SIZE).order(ByteOrder.LITTLE_ENDIAN).getInt());
+        long expectedSize = BINARY_HEADER_SIZE + BINARY_COUNT_SIZE + facetCount * BINARY_FACET_SIZE;
+
+        // A binary STL header is arbitrary text and is allowed to start with "solid".
+        // The declared facet count and exact file size provide an unambiguous signal.
+        if (expectedSize == file.length()) {
+            return true;
+        }
+
+        String prefix = new String(headerAndCount, StandardCharsets.US_ASCII).stripLeading();
+        if (!prefix.regionMatches(true, 0, "solid", 0, "solid".length())) {
+            return true;
+        }
+
+        // A malformed or truncated binary file may not match its declared size.
+        // Binary headers/counts normally expose NUL or other control bytes, while an
+        // ASCII STL's opening text does not.
+        for (byte value : headerAndCount) {
+            int unsignedValue = Byte.toUnsignedInt(value);
+            if (unsignedValue == 0
+                    || (unsignedValue < 0x20 && unsignedValue != '\t'
+                    && unsignedValue != '\n' && unsignedValue != '\r')) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private static List<Facet> readBinary(InputStream is) throws IOException {
-        byte[] header = new byte[80];
-        if (is.read(header) != 80) {
-            throw new IOException("Malformed binary STL: Header too short");
+    private static List<Facet> readBinary(InputStream is, long fileSize) throws IOException {
+        byte[] header = new byte[BINARY_HEADER_SIZE];
+        readFully(is, header, "header");
+
+        byte[] countBytes = new byte[BINARY_COUNT_SIZE];
+        readFully(is, countBytes, "facet count");
+
+        long unsignedFacetCount = Integer.toUnsignedLong(
+                ByteBuffer.wrap(countBytes).order(ByteOrder.LITTLE_ENDIAN).getInt());
+        long expectedSize = BINARY_HEADER_SIZE + BINARY_COUNT_SIZE
+                + unsignedFacetCount * BINARY_FACET_SIZE;
+        if (expectedSize > fileSize) {
+            throw new IOException("Malformed binary STL: expected " + expectedSize
+                    + " bytes for " + unsignedFacetCount + " facets, but file has " + fileSize);
+        }
+        if (unsignedFacetCount > Integer.MAX_VALUE) {
+            throw new IOException("Malformed binary STL: facet count is too large: " + unsignedFacetCount);
         }
 
-        byte[] countBytes = new byte[4];
-        if (is.read(countBytes) != 4) {
-            throw new IOException("Malformed binary STL: Facet count missing");
-        }
-
-        int facetCount = ByteBuffer.wrap(countBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        int facetCount = (int) unsignedFacetCount;
         List<Facet> facets = new ArrayList<>(facetCount);
 
-        byte[] facetBuffer = new byte[50];
+        byte[] facetBuffer = new byte[BINARY_FACET_SIZE];
         for (int i = 0; i < facetCount; i++) {
-            if (is.read(facetBuffer) != 50) {
-                break; // Unexpected end of file
-            }
+            readFully(is, facetBuffer, "facet " + (i + 1));
             ByteBuffer bb = ByteBuffer.wrap(facetBuffer).order(ByteOrder.LITTLE_ENDIAN);
             
             // Convert STL Z-up to Minecraft Y-up: STL(x,y,z) -> MC(y,z,x)
@@ -78,6 +120,17 @@ public class STLReader {
         }
 
         return facets;
+    }
+
+    private static void readFully(InputStream input, byte[] buffer, String field) throws IOException {
+        int offset = 0;
+        while (offset < buffer.length) {
+            int read = input.read(buffer, offset, buffer.length - offset);
+            if (read == -1) {
+                throw new IOException("Malformed binary STL: incomplete " + field);
+            }
+            offset += read;
+        }
     }
 
     private static List<Facet> readAscii(InputStream is) throws IOException {
